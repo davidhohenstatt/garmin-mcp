@@ -5,7 +5,7 @@ import { error, jsonResult, safely, table } from "../result";
 import { aggregate, summarizeDay, summarizeHrv, summarizeSleep, summarizeWeighIn } from "../summaries";
 
 type Row = Record<string, unknown>;
-type Source = "daily" | "sleep" | "hrv" | "weight";
+type Source = "daily" | "sleep" | "hrv" | "weight" | "vo2max";
 
 /** Each metric is a few columns from one Garmin source; only the sources a request needs are fetched. */
 const METRICS = {
@@ -20,6 +20,7 @@ const METRICS = {
   spo2: { source: "daily", columns: ["avgSpO2"] },
   weight: { source: "weight", columns: ["weightKg", "fatPct", "muscleKg"] },
   bodyComposition: { source: "weight", columns: ["waterPct", "boneKg", "visceralFat"] },
+  vo2max: { source: "vo2max", columns: ["vo2Run", "vo2Bike"] },
 } as const satisfies Record<string, { source: Source; columns: readonly string[] }>;
 
 type Metric = keyof typeof METRICS;
@@ -35,7 +36,7 @@ export function registerTrendsTool({ server, garmin, today }: ToolContext) {
     {
       title: "Trends",
       description:
-        "Health metrics over a date range as one table: a row per day, or per ISO week (Monday) or month with averages. Pick metrics; default is the recovery set (sleep, hrv, restingHR, bodyBattery, stress). Sleep and HRV belong to the wake-up date. Weight is in kg. Range defaults to the last 14 days, max 366; period defaults to day up to 31 days, week up to 183, month beyond.",
+        "Health metrics over a date range as one table: a row per day, or per ISO week (Monday) or month with averages. Pick metrics; default is the recovery set (sleep, hrv, restingHR, bodyBattery, stress). vo2max gives Garmin's running and cycling VO2max on the days it was updated. Sleep and HRV belong to the wake-up date. Weight is in kg. Range defaults to the last 14 days, max 366; period defaults to day up to 31 days, week up to 183, month beyond.",
       inputSchema: z.object({
         metrics: z.array(z.enum(METRIC_NAMES)).min(1).optional(),
         ...dateRange,
@@ -51,8 +52,9 @@ export function registerTrendsTool({ server, garmin, today }: ToolContext) {
         const sources = new Set<Source>(metrics.map((metric) => METRICS[metric].source));
 
         const fetchers: Record<Source, () => Promise<Row[]>> = {
+          // Garmin answers 500 for daily summaries over more than ~264 days per request.
           daily: () =>
-            fetchInWindows<Row>(start, end, 365, async (from, to) => {
+            fetchInWindows<Row>(start, end, 180, async (from, to) => {
               const page = await garmin.getJson<{ data?: Row[] }>("/usersummary-service/v2/dailysummaries", { startDate: from, endDate: to });
               return page?.data ?? [];
             }).then((days) => days.map(summarizeDay)),
@@ -65,6 +67,19 @@ export function registerTrendsTool({ server, garmin, today }: ToolContext) {
               const page = await garmin.getJson<{ hrvSummaries?: Row[] }>(`/hrv-service/hrv/daily/${from}/${to}`);
               return page?.hrvSummaries ?? [];
             }).then((nights) => nights.map(summarizeHrv)),
+          // Running and cycling VO2max, on the days Garmin updated them.
+          vo2max: () =>
+            fetchInWindows<Row>(start, end, 180, async (from, to) => {
+              const entries = (await garmin.getJson<Row[]>(`/metrics-service/metrics/maxmet/daily/${from}/${to}`)) ?? [];
+              return entries.flatMap((entry) => {
+                const cycling = entry.cycling as Row | undefined;
+                const running = (entry.generic ?? entry.running) as Row | undefined;
+                return [
+                  ...(running ? [{ date: running.calendarDate, vo2Run: running.vo2MaxPreciseValue ?? running.vo2MaxValue }] : []),
+                  ...(cycling ? [{ date: cycling.calendarDate, vo2Bike: cycling.vo2MaxPreciseValue ?? cycling.vo2MaxValue }] : []),
+                ];
+              });
+            }),
           // One request covers a year; several weigh-ins a day keep the last one.
           weight: async () => {
             const entries = (await garmin.getJson<Row[]>(`/weight-service/weight/all/${start}/${end}`)) ?? [];

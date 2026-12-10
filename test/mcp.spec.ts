@@ -258,11 +258,8 @@ describe("MCP server", () => {
     expect(searches.map((url) => url.searchParams.get("start"))).toEqual(["0", "100"]);
     expect(searches[0]!.searchParams.get("excludeChildren")).toBe("false");
     expect(JSON.parse(result.content.at(-1)!.text)).toEqual({
-      columns: ["month", "sport", "count", "distKm", "hours", "ascentM", "load"],
-      rows: [
-        ["2026-01", "running", 150, 750, 62.5, 0, 0],
-        ["2026-01", "all", 150, 750, 62.5, 0, 0],
-      ],
+      columns: ["month", "sport", "count", "distKm", "hours", "load"],
+      rows: [["2026-01", "running", 150, 750, 62.5, 0]],
     });
   });
 
@@ -289,10 +286,17 @@ describe("MCP server", () => {
   });
 
   it("returns Garmin errors as tool errors", async () => {
-    garmin = mockGarmin(() => new Response(null, { status: 404 }));
+    garmin = mockGarmin(() => new Response(null, { status: 500 }));
+    const result = await callTool("garmin_profile");
+    expect(result.isError).toBe(true);
+    expect(result.content[0]!.text).toMatch(/server error/);
+  });
+
+  it("says plainly when an activity id isn't in the account (Garmin answers 403)", async () => {
+    garmin = mockGarmin(() => new Response("{}", { status: 403 }));
     const result = await callTool("garmin_activity", { id: 123 });
     expect(result.isError).toBe(true);
-    expect(result.content[0]!.text).toMatch(/nothing at this address/);
+    expect(result.content[0]!.text).toMatch(/No activity with id 123/);
   });
 
   it("rejects ranges that run backwards", async () => {
@@ -359,7 +363,7 @@ describe("activity details", () => {
     expect(decoded.laps.rows).toHaveLength(2);
     // 3 m/s for 600 s: one full kilometre and an 800 m remainder, at 5:33/km.
     expect(decoded.splits).toEqual({
-      columns: ["distanceMeters", "seconds", "pacePerKm", "avgHeartRate"],
+      columns: ["distM", "timeS", "pace", "avgHR"],
       rows: [
         [1000, 333, "5:33", 140],
         [797, 266, "5:33", 140],
@@ -401,5 +405,314 @@ describe("activity details", () => {
     const result = await callTool("garmin_activity", { id: 123 });
     expect(result.isError).toBeFalsy();
     expect(result.content[0]!.text).toMatch(/No FIT file/);
+  });
+});
+
+describe("live-check fixes", () => {
+  let garmin: ReturnType<typeof mockGarmin> | undefined;
+  afterEach(() => garmin?.restore());
+
+  type MesgNames = "FILE_ID" | "RECORD" | "LAP" | "SESSION" | "ACTIVITY" | "SET" | "TIME_IN_ZONE";
+  const mesgNum = Profile.MesgNum as Record<MesgNames, number>;
+  const start = new Date("2026-11-01T08:00:00Z");
+  const at = (seconds: number) => new Date(start.getTime() + seconds * 1000);
+  const fit = (build: (write: <T extends object>(num: number, mesg: T) => void) => void) => {
+    const encoder = new Encoder();
+    const write = <T extends object>(num: number, mesg: T) => encoder.onMesg(num, mesg);
+    write(mesgNum.FILE_ID, { type: "activity", manufacturer: "development", product: 1, timeCreated: start });
+    build(write);
+    return encoder.close();
+  };
+  const detail = (typeKey: string, summary: object = {}) =>
+    Response.json({ activityId: 1, activityName: "Test", activityTypeDTO: { typeKey }, summaryDTO: { startTimeLocal: "2026-11-01T09:00:00.0", ...summary } });
+  const activity = async (file: Uint8Array, typeKey: string, summary: object = {}) => {
+    garmin = mockGarmin((url) => (url.pathname.startsWith("/download-service/") ? new Response(file) : detail(typeKey, summary)));
+    return JSON.parse((await callTool("garmin_activity", { id: 1 })).content.at(-1)!.text);
+  };
+  /** Records at constant speed, one per second. */
+  const ride = (write: <T extends object>(num: number, mesg: T) => void, seconds: number, speed: number) => {
+    for (let second = 0; second <= seconds; second++) write(mesgNum.RECORD, { timestamp: at(second), distance: second * speed, heartRate: 130 });
+  };
+
+  it("fetches long daily-summary ranges in 180-day windows", async () => {
+    garmin = mockGarmin(() => Response.json({ data: [] }));
+    await callTool("garmin_trends", { metrics: ["restingHR"], startDate: "2025-12-11", endDate: "2026-12-10" });
+    expect(garmin.calls.map((url) => url.searchParams.get("startDate"))).toEqual(["2025-12-11", "2026-06-09", "2026-12-06"]);
+  });
+
+  it("returns running and cycling VO2max as a trend", async () => {
+    garmin = mockGarmin(() =>
+      Response.json([
+        { generic: { calendarDate: "2026-11-13", vo2MaxPreciseValue: 63.7, vo2MaxValue: 64 } },
+        { cycling: { calendarDate: "2026-11-24", vo2MaxPreciseValue: 60.7, vo2MaxValue: 61 } },
+      ]),
+    );
+    const result = await callTool("garmin_trends", { metrics: ["vo2max"], startDate: "2026-11-01", endDate: "2026-11-30" });
+    expect(garmin.calls[0]!.pathname).toBe("/metrics-service/metrics/maxmet/daily/2026-11-01/2026-11-30");
+    expect(JSON.parse(result.content.at(-1)!.text)).toEqual({
+      columns: ["date", "vo2Run", "vo2Bike"],
+      rows: [
+        ["2026-11-13", 63.7, null],
+        ["2026-11-24", null, 60.7],
+      ],
+    });
+  });
+
+  it("explains future and empty days instead of returning an empty object", async () => {
+    garmin = mockGarmin((url) => Response.json(url.pathname.includes("dailysummaries") ? { data: [] } : url.pathname.includes("/hrv/") ? {} : []));
+    expect((await callTool("garmin_day", { date: "2099-01-01" })).content[0]!.text).toMatch(/in the future/);
+    expect(garmin.calls).toHaveLength(0);
+    expect((await callTool("garmin_day", { date: "2015-01-01" })).content[0]!.text).toMatch(/no data for 2015-01-01/);
+  });
+
+  it("adds bed and wake time, sleep feedback, Body Battery charge and naps to the day", async () => {
+    garmin = mockGarmin((url) => {
+      if (url.pathname.includes("dailysummaries")) {
+        return Response.json({
+          data: [
+            {
+              calendarDate: "2026-12-06",
+              bodyBattery: {
+                chargedValue: 57,
+                drainedValue: 75,
+                activityEvents: [
+                  { eventType: "SLEEP", durationInMillis: 26_940_000 },
+                  { eventType: "NAP", durationInMillis: 7_620_000 },
+                  { eventType: "NAP", durationInMillis: 1_380_000 },
+                ],
+              },
+            },
+          ],
+        });
+      }
+      if (url.pathname.includes("dailySleepSummariesByDate")) {
+        return Response.json([
+          {
+            calendarDate: "2026-12-06",
+            sleepStartTimestampLocal: "2026-12-06T01:01:14",
+            sleepEndTimestampLocal: "2026-12-06T08:30:00",
+            sleepScoreFeedback: "POSITIVE_OPTIMAL_STRUCTURE",
+            nextSleepNeed: { actual: 480 },
+          },
+        ]);
+      }
+      return Response.json(url.pathname.includes("/hrv/") ? {} : []);
+    });
+    const day = JSON.parse((await callTool("garmin_day", { date: "2026-12-06" })).content.at(-1)!.text);
+    expect(day.sleep).toEqual({ bed: "01:01", wake: "08:30", feedback: "POSITIVE_OPTIMAL_STRUCTURE", needTonightH: 8 });
+    expect(day.wellness).toEqual({ bbCharged: 57, bbDrained: 75, napMin: 150 });
+  });
+
+  it("maps sport families to Garmin keys and filters ski families locally", async () => {
+    garmin = mockGarmin(() => Response.json([]));
+    await callTool("garmin_activities", { sport: "strength" });
+    expect(garmin.calls.at(-1)!.searchParams.get("activityType")).toBe("strength_training");
+
+    garmin.restore();
+    garmin = mockGarmin(() =>
+      Response.json([
+        { activityId: 1, startTimeLocal: "2026-01-10 09:00:00", activityType: { typeKey: "backcountry_skiing_snowboarding_ws" }, duration: 9000 },
+        { activityId: 2, startTimeLocal: "2026-01-09 09:00:00", activityType: { typeKey: "resort_skiing_snowboarding_ws" }, duration: 9000 },
+        { activityId: 3, startTimeLocal: "2026-01-08 09:00:00", activityType: { typeKey: "running" }, duration: 1800 },
+      ]),
+    );
+    const result = await callTool("garmin_activities", { sport: "ski_touring" });
+    expect(garmin.calls.at(-1)!.searchParams.has("activityType")).toBe(false);
+    expect(JSON.parse(result.content.at(-1)!.text).rows.map((row: unknown[]) => row[0])).toEqual([1]);
+  });
+
+  it("explains an unknown sport", async () => {
+    garmin = mockGarmin(() => new Response("{}", { status: 400 }));
+    const result = await callTool("garmin_activities", { sport: "quidditch" });
+    expect(result.isError).toBe(true);
+    expect(result.content[0]!.text).toMatch(/ski_touring/);
+  });
+
+  it("retries an accented search without accents", async () => {
+    garmin = mockGarmin((url) =>
+      Response.json(url.searchParams.get("search") === "Zurich" ? [{ activityId: 5, activityName: "Zurich Running", activityType: { typeKey: "running" } }] : []),
+    );
+    const result = await callTool("garmin_activities", { search: "Zürich" });
+    expect(garmin.calls.map((url) => url.searchParams.get("search"))).toEqual(["Zürich", "Zurich"]);
+    expect(JSON.parse(result.content.at(-1)!.text).rows).toHaveLength(1);
+  });
+
+  it("counts a triathlon's load once while legs keep their sport", async () => {
+    const row = (activityId: number, time: string, typeKey: string, distance: number, duration: number, load: number) => ({
+      activityId,
+      startTimeLocal: `2024-06-02 ${time}:00`,
+      activityType: { typeKey },
+      distance,
+      duration,
+      activityTrainingLoad: load,
+    });
+    garmin = mockGarmin(() =>
+      Response.json([
+        row(1, "11:45", "multi_sport", 52_890, 9168, 565),
+        row(2, "11:45", "open_water_swimming", 1000, 1224, 36),
+        row(3, "12:06", "transition", 100, 60, 40),
+        row(4, "12:07", "road_biking", 41_800, 5220, 226),
+        row(5, "13:34", "transition", 100, 50, 222),
+        row(6, "13:35", "running", 9900, 2664, 565),
+      ]),
+    );
+    const result = await callTool("garmin_activities", { startDate: "2024-06-02", endDate: "2024-06-02", groupBy: "total" });
+    const { columns, rows } = JSON.parse(result.content.at(-1)!.text);
+    const bySport = Object.fromEntries(rows.map((r: unknown[]) => [r[0], Object.fromEntries(columns.map((c: string, i: number) => [c, r[i]]))]));
+    expect(bySport.multisport).toMatchObject({ count: 1, load: 565 });
+    expect(bySport.running).toMatchObject({ count: 1, distKm: 9.9, load: 0 });
+    expect(bySport.all).toMatchObject({ count: 5, load: 565 });
+    expect(result.content[0]!.text).toMatch(/multisport rows/);
+  });
+
+  it("shows bike splits in km/h", async () => {
+    // 20 km at 8 m/s, with a single lap: splits are computed.
+    const decoded = await activity(fit((write) => ride(write, 2500, 8)), "road_biking");
+    expect(decoded.splits.columns).toEqual(["distM", "timeS", "kmh", "avgHR"]);
+    expect(decoded.splits.rows[0]).toEqual([5000, 625, 28.8, 130]);
+  });
+
+  it("skips splits when laps are regular auto-laps, keeps them for intervals", async () => {
+    const autoLaps = fit((write) => {
+      ride(write, 1200, 3);
+      for (let lap = 0; lap < 4; lap++) write(mesgNum.LAP, { timestamp: at((lap + 1) * 300), startTime: at(lap * 300), totalDistance: lap < 3 ? 1000 : 600, totalTimerTime: 300 });
+    });
+    expect(await activity(autoLaps, "running")).not.toHaveProperty("splits");
+
+    const intervals = fit((write) => {
+      ride(write, 1200, 3);
+      [400, 1200, 400, 1600].forEach((distance, lap) =>
+        write(mesgNum.LAP, { timestamp: at((lap + 1) * 300), startTime: at(lap * 300), totalDistance: distance, totalTimerTime: 300 }),
+      );
+    });
+    expect(await activity(intervals, "running")).toHaveProperty("splits");
+  });
+
+  it("merges a tiny last split into the one before", async () => {
+    // 3,027 m: the last 27 m join the third kilometre.
+    const decoded = await activity(fit((write) => ride(write, 1009, 3)), "running");
+    expect(decoded.splits.rows.map((row: unknown[]) => row[0])).toEqual([1000, 1000, 1027]);
+  });
+
+  it("folds swim rests into laps and gives pace per 100 m", async () => {
+    const swim = fit((write) => {
+      const laps: Array<[number, number]> = [
+        [100, 116],
+        [0, 223],
+        [200, 217],
+        [0, 43],
+        [200, 228],
+      ];
+      let t = 0;
+      for (const [distance, time] of laps) {
+        write(mesgNum.LAP, { timestamp: at(t + time), startTime: at(t), totalDistance: distance, totalTimerTime: time, avgHeartRate: 120 });
+        t += time;
+      }
+    });
+    const decoded = await activity(swim, "lap_swimming", { distance: 500, duration: 827, movingDuration: 561, averageSwolf: 40, poolLength: 2500, activeLengths: 20 });
+    expect(decoded).toMatchObject({ pace100m: "1:52", swolf: 40, poolM: 25, lengths: 20 });
+    expect(decoded).not.toHaveProperty("kmh");
+    expect(decoded.laps).toEqual({
+      columns: ["lap", "distM", "timeS", "pace100m", "avgHR", "restS"],
+      rows: [
+        [1, 100, 116, "1:56", 120, 223],
+        [2, 200, 217, "1:49", 120, 43],
+        [3, 200, 228, "1:54", 120, null],
+      ],
+    });
+  });
+
+  it("trims Garmin's padding from power zones", async () => {
+    const decoded = await activity(
+      fit((write) =>
+        write(mesgNum.TIME_IN_ZONE, {
+          timestamp: at(600),
+          referenceMesg: "session",
+          referenceIndex: 0,
+          timeInPowerZone: [313, 1059, 421, 136, 26, 0, 0, 0],
+          powerZoneHighBoundary: [291, 359, 400, 447, 514, 4000, 0, 0],
+        }),
+      ),
+      "running",
+    );
+    expect(decoded.powerZones).toEqual({ seconds: [313, 1059, 421, 136, 26], upperW: [291, 359, 400, 447, 514] });
+  });
+
+  it("says when strength sets weren't recorded, and drops empty weights and blips", async () => {
+    const unrecorded = fit((write) =>
+      write(mesgNum.SET, { timestamp: at(3600), startTime: start, duration: 3600, repetitions: 5, setType: "active", messageIndex: 0 }),
+    );
+    expect((await activity(unrecorded, "strength_training")).sets).toMatch(/not recorded/);
+
+    const recorded = fit((write) => {
+      write(mesgNum.SET, { timestamp: at(4), startTime: start, duration: 4, setType: "active", messageIndex: 0 });
+      write(mesgNum.SET, { timestamp: at(60), startTime: at(4), duration: 43, repetitions: 10, weight: 0, setType: "active", category: ["squat"], messageIndex: 1 });
+      write(mesgNum.SET, { timestamp: at(120), startTime: at(60), duration: 40, repetitions: 11, weight: 0, setType: "active", messageIndex: 2 });
+    });
+    expect((await activity(recorded, "strength_training")).sets).toEqual({
+      columns: ["exercise", "reps", "timeS"],
+      rows: [
+        ["squat", 10, 43],
+        ["unrecognised", 11, 40],
+      ],
+    });
+  });
+
+  it("splits a triathlon into legs, tags laps and sums zones over all legs", async () => {
+    const race = fit((write) => {
+      write(mesgNum.LAP, { timestamp: at(1200), startTime: start, totalDistance: 1000, totalTimerTime: 1200 });
+      write(mesgNum.LAP, { timestamp: at(4800), startTime: at(1200), totalDistance: 40_000, totalTimerTime: 3600 });
+      write(mesgNum.LAP, { timestamp: at(7200), startTime: at(4800), totalDistance: 10_000, totalTimerTime: 2400 });
+      const zone = (index: number, seconds: number[]) =>
+        write(mesgNum.TIME_IN_ZONE, { timestamp: at(7200), referenceMesg: "session", referenceIndex: index, timeInHrZone: seconds, hrZoneHighBoundary: [96, 115, 134, 154, 173, 192] });
+      zone(0, [0, 600, 600, 0, 0, 0]);
+      zone(1, [0, 0, 1800, 1800, 0, 0]);
+      zone(2, [0, 0, 0, 1200, 1200, 0]);
+      const session = (sport: string, first: number, distance: number, time: number) =>
+        write(mesgNum.SESSION, { timestamp: at(7200), startTime: start, sport, firstLapIndex: first, numLaps: 1, totalDistance: distance, totalTimerTime: time, totalElapsedTime: time });
+      session("swimming", 0, 1000, 1200);
+      session("cycling", 1, 40_000, 3600);
+      session("running", 2, 10_000, 2400);
+    });
+    const decoded = await activity(race, "multi_sport");
+    expect(decoded.legs.rows.map((row: unknown[]) => row.slice(0, 3))).toEqual([
+      ["swimming", 1, 20],
+      ["cycling", 40, 60],
+      ["running", 10, 40],
+    ]);
+    expect(decoded.laps.columns).toContain("leg");
+    expect(decoded.laps.rows.map((row: unknown[]) => row[1])).toEqual(["swimming", "cycling", "running"]);
+    expect(decoded.hrZones.seconds).toEqual([0, 600, 2400, 3000, 1200, 0]);
+  });
+
+  it("adds ride metrics and drops zero moving time", async () => {
+    const decoded = await activity(fit(() => {}), "indoor_cycling", {
+      duration: 4567,
+      movingDuration: 0,
+      trainingEffectLabel: "LACTATE_THRESHOLD",
+      trainingStressScore: 86.9,
+      intensityFactor: 0.837,
+      functionalThresholdPower: 276,
+      maxPowerTwentyMinutes: 216.48,
+      differenceBodyBattery: -20,
+    });
+    expect(decoded).toMatchObject({ teLabel: "LACTATE_THRESHOLD", tss: 87, if: 0.84, ftp: 276, best20W: 216, bbDelta: -20 });
+    expect(decoded).not.toHaveProperty("movingMin");
+  });
+
+  it("strips account noise and duplicate GMT timestamps from raw reads", async () => {
+    garmin = mockGarmin(() =>
+      Response.json({
+        activityName: "Ride",
+        ownerFullName: "Someone",
+        ownerProfileImageUrlSmall: "https://example.com/a.png",
+        activityUUID: { uuid: "x" },
+        metadataDTO: { userInfoDto: { fullname: "Someone" } },
+        startTimeGMT: "2026-12-01T18:35:56.0",
+        startTimeLocal: "2026-12-01T19:35:56.0",
+      }),
+    );
+    const result = await callTool("garmin_raw", { path: "/activity-service/activity/1" });
+    expect(JSON.parse(result.content.at(-1)!.text)).toEqual({ activityName: "Ride", metadataDTO: {}, startTimeLocal: "2026-12-01T19:35:56.0" });
   });
 });

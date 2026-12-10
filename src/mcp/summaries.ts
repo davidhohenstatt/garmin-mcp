@@ -24,12 +24,30 @@ export function summarizeDay(day: Row): Row {
     avgStress: path(day, "stress", "avgLevel"),
     bbMax: path(day, "bodyBattery", "maxValue"),
     bbMin: path(day, "bodyBattery", "minValue"),
+    bbCharged: path(day, "bodyBattery", "chargedValue"),
+    bbDrained: path(day, "bodyBattery", "drainedValue"),
+    napMin: napMinutes(path(day, "bodyBattery", "activityEvents")),
     modMin: path(day, "intensityMinutes", "moderate"),
     vigMin: path(day, "intensityMinutes", "vigorous"),
     activeKcal: path(day, "calories", "burnedActive"),
     avgSpO2: path(day, "pulseOx", "avgValue"),
     avgResp: path(day, "respiration", "avgValue"),
   };
+}
+
+function napMinutes(events: unknown): number | undefined {
+  if (!Array.isArray(events)) return undefined;
+  const ms = events
+    .filter((event) => (event as Row)?.eventType === "NAP")
+    .reduce((sum, event) => sum + (num((event as Row).durationInMillis) ?? 0), 0);
+  return ms > 0 ? Math.round(ms / 60_000) : undefined;
+}
+
+/** "HH:MM" of a local timestamp, sent either as an ISO-like string or as epoch milliseconds. */
+function clock(value: unknown): string | undefined {
+  if (typeof value === "string") return value.slice(11, 16) || undefined;
+  if (typeof value === "number" && value > 1e12) return new Date(value).toISOString().slice(11, 16);
+  return undefined;
 }
 
 /** One night of `sleep-service/sleep/dailySleepSummariesByDate`, by wake-up date. */
@@ -44,6 +62,10 @@ export function summarizeSleep(night: Row): Row {
     sleepNeedH: round(num(path(night, "sleepNeed", "actual")) !== undefined ? (path(night, "sleepNeed", "actual") as number) / 60 : undefined, 2),
     sleepHR: night.avgHeartRate,
     sleepStress: night.avgSleepStress,
+    bed: clock(night.sleepStartTimestampLocal),
+    wake: clock(night.sleepEndTimestampLocal),
+    feedback: night.sleepScoreFeedback,
+    needTonightH: round(num(path(night, "nextSleepNeed", "actual")) !== undefined ? (path(night, "nextSleepNeed", "actual") as number) / 60 : undefined, 2),
   };
 }
 
@@ -96,13 +118,27 @@ export function inKilograms(value: unknown): unknown {
 
 const typeKey = (value: unknown) => (value as { typeKey?: string } | undefined)?.typeKey;
 
+function formatDuration(totalSeconds: number): string {
+  const rounded = Math.round(totalSeconds);
+  return `${Math.floor(rounded / 60)}:${String(rounded % 60).padStart(2, "0")}`;
+}
+
+/** Pace per 100 m over moving time (rests excluded), as swimmers read it. */
+export function swimPace(distanceMeters: unknown, movingSeconds: unknown): string | undefined {
+  const distance = num(distanceMeters);
+  const time = num(movingSeconds);
+  return distance && time ? formatDuration((time / distance) * 100) : undefined;
+}
+
 /** One activity from the activity search, in a dozen short columns. */
 export function summarizeActivity(activity: Row): Row {
   const distance = num(activity.distance);
+  const type = typeKey(activity.activityType) ?? activity.activityType;
+  const swim = sportOf(String(type ?? "")) === "swimming";
   return {
     id: activity.activityId,
     start: typeof activity.startTimeLocal === "string" ? activity.startTimeLocal.slice(0, 16) : activity.startTimeLocal,
-    type: typeKey(activity.activityType) ?? activity.activityType,
+    type,
     name: activity.activityName,
     distKm: distance ? round(distance / 1000, 2) : undefined,
     timeMin: round(num(activity.duration) !== undefined ? (activity.duration as number) / 60 : undefined, 1),
@@ -115,6 +151,7 @@ export function summarizeActivity(activity: Row): Row {
     aeroTE: round(activity.aerobicTrainingEffect, 1),
     anaeTE: round(activity.anaerobicTrainingEffect, 1),
     vo2max: activity.vO2MaxValue,
+    ...(swim && { pace100m: swimPace(activity.distance, activity.movingDuration), swolf: activity.averageSwolf }),
     startLocation: summaryStart(activity),
   };
 }
@@ -154,7 +191,7 @@ export function isoWeekStart(date: string): string {
 }
 
 /** Activity types that only wrap the legs of a race (the legs are separate activities). */
-const MULTISPORT = new Set(["multi_sport", "triathlon", "duathlon", "aquathlon", "swimrun", "adventure_race"]);
+const MULTISPORT = new Set(["multi_sport", "multisport", "triathlon", "duathlon", "aquathlon", "swimrun", "adventure_race"]);
 
 export function isMultisport(typeKey: string): boolean {
   return MULTISPORT.has(normalize(typeKey));
@@ -185,8 +222,8 @@ export type TotalsPeriod = "week" | "month" | "total";
 
 /**
  * Activity totals per period and sport, plus an `all` row per period. Rows are
- * compact activities (summarizeActivity); remove multisport wrappers first
- * with withoutMultisportWrappers.
+ * compact activities (summarizeActivity), passed through resolveMultisport
+ * first. With a single sport, the repeated `all` rows are left out.
  */
 export function activityTotals(activities: Row[], by: TotalsPeriod): Row[] {
   type Totals = { count: number; km: number; min: number; ascent: number; load: number; hrSum: number; hrMin: number };
@@ -201,6 +238,12 @@ export function activityTotals(activities: Row[], by: TotalsPeriod): Row[] {
     for (const key of [sportOf(String(activity.type ?? "unknown")), "all"]) {
       const totals = sports.get(key) ?? empty();
       sports.set(key, totals);
+      if (activity.loadOnly) {
+        // A race wrapper: its legs are counted separately; only its load counts here.
+        totals.load += num(activity.load) ?? 0;
+        if (key !== "all") totals.count += 1;
+        continue;
+      }
       const minutes = num(activity.timeMin) ?? 0;
       totals.count += 1;
       totals.km += num(activity.distKm) ?? 0;
@@ -215,18 +258,22 @@ export function activityTotals(activities: Row[], by: TotalsPeriod): Row[] {
   }
 
   const periodFields = (period: string): Row => (by === "total" ? {} : by === "month" ? { month: period } : { week: period });
+  // With one sport in the whole result, the `all` rows only repeat it.
+  const sportsSeen = new Set([...groups.values()].flatMap((sports) => [...sports.keys()].filter((key) => key !== "all")));
+  const showAll = sportsSeen.size > 1;
   return [...groups]
     .sort(([a], [b]) => a.localeCompare(b))
     .flatMap(([period, sports]) =>
       [...sports]
+        .filter(([sport]) => showAll || sport !== "all")
         .sort(([a], [b]) => (a === "all" ? 1 : b === "all" ? -1 : a.localeCompare(b)))
         .map(([sport, totals]) => ({
           ...periodFields(period),
           sport,
           count: totals.count,
-          distKm: round(totals.km, 1),
-          hours: round(totals.min / 60, 2),
-          ascentM: Math.round(totals.ascent),
+          distKm: totals.km > 0 ? round(totals.km, 1) : undefined,
+          hours: totals.min > 0 ? round(totals.min / 60, 2) : undefined,
+          ascentM: totals.ascent > 0 ? Math.round(totals.ascent) : undefined,
           load: Math.round(totals.load),
           avgHR: totals.hrMin > 0 ? Math.round(totals.hrSum / totals.hrMin) : undefined,
         })),
@@ -239,21 +286,45 @@ const minutesOf = (start: unknown) => {
 };
 
 /**
- * Drop multisport wrappers (triathlon, duathlon…) whose legs are also in the
- * list, so totals count each leg once under swimming, cycling or running.
- * A leg is any other activity that starts while the wrapper runs.
+ * Multisport races (triathlon…) come as a wrapper plus one activity per leg.
+ * Legs keep their distance, time and heart rate under their own sport, but
+ * Garmin's training load on legs is cumulative (the last leg carries the whole
+ * race), so leg loads are cleared and the wrapper contributes only its load,
+ * once, as a `multisport` row. A leg is any other activity that starts while
+ * the wrapper runs. Wrappers without legs in the list stay as they are.
  */
-export function withoutMultisportWrappers(activities: Row[]): Row[] {
-  return activities.filter((activity) => {
-    if (!isMultisport(String(activity.type ?? ""))) return true;
+export function resolveMultisport(activities: Row[]): Row[] {
+  const legsOf = new Map<Row, Row[]>();
+  for (const activity of activities) {
+    if (!isMultisport(String(activity.type ?? ""))) continue;
     const from = minutesOf(activity.start);
-    const to = from === undefined ? undefined : from + (num(activity.timeMin) ?? 0);
-    if (from === undefined || to === undefined) return true;
-    const hasLegs = activities.some((other) => {
+    if (from === undefined) continue;
+    const to = from + (num(activity.timeMin) ?? 0);
+    const legs = activities.filter((other) => {
       if (other === activity) return false;
       const start = minutesOf(other.start);
       return start !== undefined && start >= from && start <= to;
     });
-    return !hasLegs;
+    if (legs.length > 0) legsOf.set(activity, legs);
+  }
+  const legs = new Set([...legsOf.values()].flat());
+  return activities.map((activity) => {
+    if (legsOf.has(activity)) return { start: activity.start, type: "multisport", load: activity.load, loadOnly: true };
+    if (legs.has(activity)) return { ...activity, load: undefined };
+    return activity;
   });
+}
+
+/** Garmin's own key for a sport family, where the two differ. */
+const GARMIN_KEY: Record<string, string> = { strength: "strength_training" };
+/** Families with no single Garmin key: activities are filtered after fetching. */
+const LOCAL_FAMILIES = new Set(["ski_touring", "resort_skiing", "xc_skiing"]);
+
+export const SPORT_FAMILIES = ["running", "cycling", "swimming", "strength", "hiking", "walking", "ski_touring", "resort_skiing", "xc_skiing"];
+
+/** How to filter by a sport: a Garmin type key to send, or a family to filter by locally. */
+export function sportFilter(sport: string | undefined): { garminKey?: string; family?: string } {
+  if (!sport) return {};
+  if (LOCAL_FAMILIES.has(sport)) return { family: sport };
+  return { garminKey: GARMIN_KEY[sport] ?? sport };
 }

@@ -46,7 +46,7 @@ On top of forwarding API calls, the server shapes the responses so a model reads
 - **Long ranges:** date ranges are split into the windows each endpoint allows and merged. `garmin_trends` picks day, week or month rows by range length, so a year is 12 rows.
 - **Only the sources needed:** `garmin_trends` fetches sleep, HRV, daily or weight data only for the metrics asked for.
 - **Location privacy:** every coordinate and polyline is removed. The only location returned is `startLocation`, rounded to two decimals (~1 km): from Garmin's summary, or, when the recording started before the GPS fix, the first position at least 60 s in.
-- **Sports:** subtypes merge into families (road, trail and treadmill running are `running`); `ski_touring`, `resort_skiing` and `xc_skiing` are kept apart (including Garmin's `_ws` keys); triathlon and other multisport legs count as swim, bike and run in totals.
+- **Sports:** subtypes merge into families (road, trail and treadmill running are `running`); `ski_touring`, `resort_skiing` and `xc_skiing` are kept apart (including Garmin's `_ws` keys); triathlon legs count as swim, bike and run in totals, while the race's training load (cumulative on Garmin's legs) counts once as `multisport`.
 - **Decoded FIT files:** `garmin_activity` decodes the original file with Garmin's [official FIT SDK](https://github.com/garmin/fit-javascript-sdk): laps, 1 km (5 km on the bike) splits, seconds in HR and power zones, strength sets with exercise names, reps and kg, and an optional ~120-row timeline.
 - **Fixed units:** Garmin sends weight and body composition in grams although its reference says kilograms; the server returns kilograms.
 - **Actionable errors:** Garmin failures (expired key, invalid range, 429…) reach the model as tool errors that say how to fix them. `garmin_day` still answers when one of its parts fails.
@@ -58,10 +58,10 @@ All tools are read-only (`readOnlyHint`). Their definitions are kept under 2,500
 
 | Tool | Returns | Garmin endpoints |
 |---|---|---|
-| `garmin_day` | One day: last night's sleep, overnight HRV vs baseline band, resting HR, Body Battery, stress, steps, intensity minutes and the day's activities | daily summaries, sleep, HRV, activity search (in parallel) |
-| `garmin_trends` | A table per day, week or month for chosen metrics: `sleep`, `hrv`, `restingHR`, `bodyBattery`, `stress`, `steps`, `intensity`, `calories`, `spo2`, `weight`, `bodyComposition` | daily summaries, sleep, HRV, weigh-ins |
-| `garmin_activities` | Activities newest first, or with `groupBy` totals per week, month or range and sport (count, km, hours, ascent, load, avg HR) | activity search |
-| `garmin_activity` | One activity: summary, laps, splits, HR/power zones, strength sets, start location, optional timeline | activity summary + FIT download |
+| `garmin_day` | One day: last night's sleep (bed/wake time, score, stages, feedback, need for tonight), overnight HRV vs baseline band, resting HR, Body Battery (incl. charged/drained), naps, stress, steps, intensity minutes and the day's activities | daily summaries, sleep, HRV, activity search (in parallel) |
+| `garmin_trends` | A table per day, week or month for chosen metrics: `sleep`, `hrv`, `restingHR`, `bodyBattery`, `stress`, `steps`, `intensity`, `calories`, `spo2`, `weight`, `bodyComposition`, `vo2max` (running and cycling) | daily summaries, sleep, HRV, weigh-ins, VO2max |
+| `garmin_activities` | Activities newest first, or with `groupBy` totals per week, month or range and sport (count, km, hours, ascent, load, avg HR). `sport` takes a family (`strength`, `ski_touring`…) or a Garmin type key; swim rows carry pace per 100 m and SWOLF | activity search |
+| `garmin_activity` | One activity: summary (incl. training-effect label, TSS/IF/FTP, Body Battery impact), laps, splits (skipped for regular auto-laps; km/h on the bike), HR/power zones, strength sets, triathlon legs, swim laps with rests folded in and pace per 100 m, start location, optional timeline | activity summary + FIT download |
 | `garmin_profile` | Heart rate zones per sport and fitness age | HR zones, fitness age |
 | `garmin_raw` | Read-only GET of any other Personal API path (nutrition, hydration, SpO2 detail, weight goals, settings…), coordinates removed | any `/<name>-service/...` path |
 
@@ -197,7 +197,9 @@ Scripts:
   - compact views, aggregations and the kilogram conversion;
   - a real FIT file generated with the SDK's encoder.
 - **CI:** [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs `pnpm typecheck` and `pnpm test` on every push to `main` and every pull request. It does not deploy.
-- **Evals:** `evals/prompts.json` holds 16 realistic questions: sleep, recovery, trends, training, totals, strength, and cases that are out of scope. They mix German and English and cover running, cycling, swimming, ski touring and strength. `evals/run.mjs` runs them through Claude Code in headless mode against a running server, with no tools other than this MCP. It records which tools the model chose, errors, how many characters the tools returned (the token cost this server adds) and the answer. It needs the Claude CLI signed in. Results contain your data and go to `evals/results/`, which is git-ignored.
+- **Evals:** `evals/live-checks.md` lists 78 checks against a real account (consistency with Garmin's raw data, edge cases, privacy, result sizes, capability gaps); rerun them after changing the tools.
+
+`evals/prompts.json` holds 16 realistic questions: sleep, recovery, trends, training, totals, strength, and cases that are out of scope. They mix German and English and cover running, cycling, swimming, ski touring and strength. `evals/run.mjs` runs them through Claude Code in headless mode against a running server, with no tools other than this MCP. It records which tools the model chose, errors, how many characters the tools returned (the token cost this server adds) and the answer. It needs the Claude CLI signed in. Results contain your data and go to `evals/results/`, which is git-ignored.
 
   ```bash
   pnpm evals --base http://localhost:8787 --model sonnet
@@ -290,6 +292,7 @@ The client opens `/authorize` in your browser: sign in with the code Access emai
 ## Limits
 
 - **What the Personal API doesn't offer:** Training Readiness, Training Status, race predictions, devices, gear, courses, or uploading workouts. It is read-only and on demand, with no webhooks. Activities may carry a per-activity `vo2max`; whether Garmin fills it varies.
+- **Range limits:** daily summaries fail above ~264 days per request, so they are fetched in 180-day windows.
 - **Rate limits:** Garmin publishes none. The server makes the requests for a range one after another, and `groupBy` scans at most 1,000 activities (10 requests).
 - **CPU:** `garmin_activity` decodes the whole FIT file, which can take more than the 10 ms of CPU per request of the Workers Free plan (157 ms for the heaviest file tested upstream). Staying within the Free plan (caching, partial decoding) is deliberately left for later.
 - **Cost:** a single user's KV and Workers usage fits comfortably in Cloudflare's free tier.

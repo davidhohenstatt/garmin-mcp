@@ -20,6 +20,14 @@ export interface JsonResultOptions {
  */
 const LOCATION_KEY = /(lat|latitude|lon|long|longitude|polyline)$/i;
 
+/**
+ * Account and bookkeeping fields Garmin repeats in many responses: the owner's
+ * name and photo URLs, internal IDs and UUIDs. They cost tokens and say
+ * nothing about the data.
+ */
+const NOISE_KEY =
+  /^(userInfoDto|owner[A-Z]\w*|ownerId|userProfile(Pk|PK|Id)|userId|displayName|displayname|fullName|fullname|profileImageUrl\w*|accessControlRuleDTO|privacy|activityUUID|uuid|deviceId)$/;
+
 /** Serialize data compactly: no nulls, no coordinates, no omitted keys, size-capped. */
 export function jsonResult(data: unknown, options: JsonResultOptions = {}): CallToolResult {
   if (data === null || data === undefined) {
@@ -113,9 +121,13 @@ function clean(value: unknown, omit: Set<string>, depth: number): unknown {
   if (typeof value === "number" && !Number.isInteger(value)) return Number(value.toPrecision(5));
   if (value === null || typeof value !== "object" || value instanceof Date) return value;
   const result: Record<string, unknown> = {};
+  const record = value as Record<string, unknown>;
   for (const [key, item] of Object.entries(value)) {
     if (item === null || item === undefined) continue;
-    if (LOCATION_KEY.test(key)) continue;
+    if (LOCATION_KEY.test(key) || NOISE_KEY.test(key)) continue;
+    // A GMT timestamp next to its local twin is the same moment twice: keep the local one.
+    const gmt = /^(.*)(GMT|Gmt)$/.exec(key);
+    if (gmt && (`${gmt[1]}Local` in record)) continue;
     // Omitted keys apply to the response objects themselves, not to arbitrary nested data.
     if (depth <= 2 && omit.has(key)) continue;
     result[key] = typeof item === "number" ? readableTimestamp(key, item) : clean(item, omit, depth + 1);
@@ -133,7 +145,7 @@ const MIN_EPOCH_MS = 1e12;
  */
 function readableTimestamp(key: string, value: number): unknown {
   if (value < MIN_EPOCH_MS || !Number.isInteger(value)) return clean(value, new Set(), 0);
-  if (/(GMT|Gmt)$/.test(key) || key === "beginTimestamp") return new Date(value).toISOString().slice(0, 19) + "Z";
+  if (/(GMT|Gmt)$/.test(key) || key === "beginTimestamp" || key === "date") return new Date(value).toISOString().slice(0, 19) + "Z";
   if (/Local$/.test(key)) return new Date(value).toISOString().slice(0, 19);
   return value;
 }

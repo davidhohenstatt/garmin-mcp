@@ -9,7 +9,7 @@ import {
   sportOf,
   summarizeActivity,
   summarizeSleep,
-  withoutMultisportWrappers,
+  resolveMultisport,
 } from "../src/mcp/summaries";
 
 const body = (result: ReturnType<typeof jsonResult>) => JSON.parse((result.content.at(-1) as { text: string }).text);
@@ -63,16 +63,20 @@ describe("jsonResult", () => {
   it("turns epoch timestamps into ISO strings and trims float noise", () => {
     const result = jsonResult({
       sleepStartTimestampGMT: 1767997800000,
-      sleepStartTimestampLocal: 1768001400000,
+      sleepEndTimestampLocal: 1768001400000,
       averageSpeed: 0.8330000162124634,
       steps: 12345,
     });
     expect(body(result)).toEqual({
       sleepStartTimestampGMT: "2026-01-09T22:30:00Z",
-      sleepStartTimestampLocal: "2026-01-09T23:30:00",
+      sleepEndTimestampLocal: "2026-01-09T23:30:00",
       averageSpeed: 0.833,
       steps: 12345,
     });
+  });
+
+  it("keeps only the local twin of a GMT timestamp", () => {
+    expect(body(jsonResult({ startTimeGMT: "2026-12-01 18:35", startTimeLocal: "2026-12-01 19:35" }))).toEqual({ startTimeLocal: "2026-12-01 19:35" });
   });
 
   it("explains an empty answer instead of returning null", () => {
@@ -201,17 +205,24 @@ describe("sports", () => {
     { id: 5, start: "2026-06-08 07:00", type: "multi_sport", distKm: 20, timeMin: 60 },
   ];
 
-  it("counts triathlon legs under their sport, not the wrapper", () => {
-    const kept = withoutMultisportWrappers(triathlon).map((row) => row.id);
-    // The 8 June multisport has no legs in the list, so it stays.
-    expect(kept).toEqual([2, 3, 4, 5]);
-    const totals = activityTotals(withoutMultisportWrappers(triathlon), "total");
-    expect(totals.map((row) => [row.sport, row.distKm])).toEqual([
-      ["cycling", 40],
-      ["multi_sport", 20],
-      ["running", 10],
-      ["swimming", 1.5],
-      ["all", 71.5],
+  it("counts triathlon legs under their sport and the race load once", () => {
+    const resolved = resolveMultisport(triathlon.map((row, index) => ({ ...row, load: [565, 36, 226, 565, 50][index] })));
+    // The 8 June multisport has no legs in the list, so it stays as it is.
+    expect(resolved.map((row) => [row.type, row.load ?? null])).toEqual([
+      ["multisport", 565],
+      ["open_water_swimming", null],
+      ["road_biking", null],
+      ["running", null],
+      ["multi_sport", 50],
+    ]);
+    const totals = activityTotals(resolved, "total");
+    expect(totals.map((row) => [row.sport, row.count, row.distKm ?? null, row.load])).toEqual([
+      ["cycling", 1, 40, 0],
+      ["multi_sport", 1, 20, 50],
+      ["multisport", 1, null, 565],
+      ["running", 1, 10, 0],
+      ["swimming", 1, 1.5, 0],
+      ["all", 4, 71.5, 615],
     ]);
   });
 
