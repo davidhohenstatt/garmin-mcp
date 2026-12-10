@@ -1,38 +1,36 @@
 /**
  * Activity file decoding. Garmin's download endpoint returns a ZIP archive with
  * the original file, usually a single FIT file. Decoding uses Garmin's official
- * FIT JavaScript SDK.
+ * FIT JavaScript SDK; the result is reduced to compact tables for the model.
  */
-import { Decoder, Stream } from "@garmin/fitsdk";
+import { Decoder, Profile, Stream } from "@garmin/fitsdk";
 import { unzipSync } from "fflate";
+import { type Table, table } from "../mcp/result";
+import { recordsStart } from "./location";
 
 const SEMICIRCLES_TO_DEGREES = 180 / 2 ** 31;
 /** Gaps between records longer than this are pauses and don't count towards split times. */
 const MAX_RECORD_GAP_S = 30;
 
-export interface FitDecodeOptions {
-  /** Include the record timeline, evenly downsampled to at most `maxRecords` points. */
-  includeRecords: boolean;
-  maxRecords: number;
-  /** Length of the computed distance splits, in metres. */
-  splitDistance: number;
+export interface FitOptions {
+  /** Include the record timeline, evenly downsampled to at most `maxRows` rows. */
+  timeline: boolean;
+  maxRows: number;
+  /** Length of the computed distance splits in metres; 0 for none. */
+  splitMeters: number;
 }
 
-export interface DecodedFitFile {
-  fileName: string;
+export interface ActivityFile {
   errors?: string[];
-  fileId?: unknown;
-  activity?: unknown;
-  sessions?: unknown[];
-  laps?: unknown[];
-  distanceSplits?: DistanceSplit[];
-  splits?: unknown[];
-  splitSummaries?: unknown[];
-  timeInZone?: unknown[];
-  devices?: unknown[];
-  events?: unknown[];
-  recordCount: number;
-  records?: RecordTable;
+  laps?: Table;
+  splits?: Table;
+  /** Seconds in heart rate zones 0-5 for the whole session, and the upper bpm limit of each zone. */
+  hrZones?: { seconds: number[]; upperBpm?: number[] };
+  powerZones?: { seconds: number[]; upperW?: number[] };
+  sets?: Table;
+  timeline?: Table;
+  /** First position a minute into the activity, for activities whose summary has no start point. */
+  startLocation?: string;
 }
 
 export interface DistanceSplit {
@@ -44,12 +42,6 @@ export interface DistanceSplit {
   ascentMeters?: number;
 }
 
-/** Records as columns + rows: a fraction of the size of one object per record. */
-export interface RecordTable {
-  columns: string[];
-  rows: unknown[][];
-}
-
 type Message = Record<string, unknown>;
 
 export function unzipActivity(bytes: Uint8Array): Array<{ name: string; data: Uint8Array }> {
@@ -58,31 +50,31 @@ export function unzipActivity(bytes: Uint8Array): Array<{ name: string; data: Ui
   return Object.entries(unzipSync(bytes)).map(([name, data]) => ({ name, data }));
 }
 
-export function decodeFit(fileName: string, data: Uint8Array, options: FitDecodeOptions): DecodedFitFile {
-  const stream = Stream.fromByteArray(data);
-  if (!Decoder.isFIT(stream)) {
-    return { fileName, errors: ["Not a FIT file; only FIT activity files can be decoded."], recordCount: 0 };
-  }
+export function isFit(data: Uint8Array): boolean {
+  return Decoder.isFIT(Stream.fromByteArray(data));
+}
 
-  const { messages, errors } = new Decoder(stream).read({ includeUnknownData: false });
-  const all = <T extends object>(list: T[] | undefined) => list?.map((message) => withDegrees(message as Message));
-  const records = (all(messages.recordMesgs) ?? []) as Message[];
+export function decodeActivity(data: Uint8Array, options: FitOptions): ActivityFile {
+  const { messages, errors } = new Decoder(Stream.fromByteArray(data)).read({ includeUnknownData: false });
+  const records = ((messages.recordMesgs ?? []) as Message[]).map(withDegrees);
+  const laps = (messages.lapMesgs ?? []) as Message[];
+  const sets = ((messages.setMesgs ?? []) as Message[]).filter((set) => set.setType === "active");
+  const zones = ((messages.timeInZoneMesgs ?? []) as Message[]).find((zone) => zone.referenceMesg === "session");
+  const splits = options.splitMeters > 0 ? distanceSplits(records, options.splitMeters) : [];
 
   return {
-    fileName,
     ...(errors.length > 0 && { errors: errors.map((error) => error.message) }),
-    fileId: messages.fileIdMesgs?.[0],
-    activity: messages.activityMesgs?.[0],
-    sessions: all(messages.sessionMesgs),
-    laps: all(messages.lapMesgs),
-    distanceSplits: distanceSplits(records, options.splitDistance),
-    splits: all(messages.splitMesgs),
-    splitSummaries: all(messages.splitSummaryMesgs),
-    timeInZone: messages.timeInZoneMesgs,
-    devices: uniqueDevices(messages.deviceInfoMesgs ?? []),
-    events: messages.eventMesgs?.filter((event) => event.event !== "timer" || event.eventType !== "start"),
-    recordCount: records.length,
-    ...(options.includeRecords && { records: recordTable(downsample(records, options.maxRecords)) }),
+    ...(laps.length > 1 && { laps: table(laps.map(compactLap)) }),
+    ...(splits.length > 0 && { splits: table(splits.map(({ split: _, ...row }) => row)) }),
+    ...(Array.isArray(zones?.timeInHrZone) && {
+      hrZones: { seconds: rounded(zones.timeInHrZone), upperBpm: zones.hrZoneHighBoundary as number[] | undefined },
+    }),
+    ...(Array.isArray(zones?.timeInPowerZone) && {
+      powerZones: { seconds: rounded(zones.timeInPowerZone), upperW: zones.powerZoneHighBoundary as number[] | undefined },
+    }),
+    ...(sets.length > 0 && { sets: table(sets.map(compactSet)) }),
+    ...(options.timeline && records.length > 0 && { timeline: timelineTable(downsample(records, options.maxRows)) }),
+    startLocation: recordsStart(records),
   };
 }
 
@@ -90,51 +82,65 @@ function isZip(bytes: Uint8Array): boolean {
   return bytes[0] === 0x50 && bytes[1] === 0x4b && bytes[2] === 0x03 && bytes[3] === 0x04;
 }
 
-/** FIT stores coordinates as semicircles; convert every `*Lat` / `*Long` field to degrees. */
-function withDegrees(message: Message): Message {
-  const converted: Message = {};
-  for (const [key, value] of Object.entries(message)) {
-    converted[key] = typeof value === "number" && /(Lat|Long)$/.test(key) ? value * SEMICIRCLES_TO_DEGREES : value;
-  }
-  return converted;
+/** FIT stores coordinates as semicircles; convert `positionLat` / `positionLong` to degrees. */
+function withDegrees(record: Message): Message {
+  const lat = record.positionLat;
+  const lon = record.positionLong;
+  return typeof lat === "number" && typeof lon === "number"
+    ? { ...record, positionLat: lat * SEMICIRCLES_TO_DEGREES, positionLong: lon * SEMICIRCLES_TO_DEGREES }
+    : record;
 }
 
-/** Devices are logged repeatedly during an activity; keep one merged entry per device. */
-function uniqueDevices(devices: readonly object[]): unknown[] {
-  const seen = new Map<string, Message>();
-  for (const { timestamp: _timestamp, ...device } of devices as Message[]) {
-    const key = String(device.deviceIndex ?? device.serialNumber ?? seen.size);
-    seen.set(key, { ...seen.get(key), ...device });
-  }
-  return [...seen.values()];
+const num = (value: unknown) => (typeof value === "number" ? value : undefined);
+const round = (value: unknown, digits = 0) => {
+  const n = num(value);
+  return n === undefined ? undefined : Math.round(n * 10 ** digits) / 10 ** digits;
+};
+const rounded = (values: unknown[]) => values.map((value) => round(value) ?? 0);
+
+function compactLap(lap: Message, index: number): Message {
+  const speed = num(lap.enhancedAvgSpeed ?? lap.avgSpeed);
+  return {
+    lap: index + 1,
+    distKm: round(num(lap.totalDistance) !== undefined ? (lap.totalDistance as number) / 1000 : undefined, 2),
+    timeS: round(lap.totalTimerTime),
+    kmh: speed !== undefined ? round(speed * 3.6, 1) : undefined,
+    avgHR: lap.avgHeartRate,
+    maxHR: lap.maxHeartRate,
+    avgW: lap.avgPower,
+    ascentM: lap.totalAscent,
+  };
+}
+
+/** Strength sets with readable exercise names, e.g. "barbellBenchPress". Weight is in kilograms. */
+function compactSet(set: Message): Message {
+  const category = Array.isArray(set.category) ? (set.category[0] as string | undefined) : undefined;
+  const subtype = Array.isArray(set.categorySubtype) ? num(set.categorySubtype[0]) : undefined;
+  const names = category ? (Profile.types as Record<string, Record<number, string> | undefined>)[`${category}ExerciseName`] : undefined;
+  return {
+    exercise: (subtype !== undefined && names?.[subtype]) || category || "unknown",
+    reps: set.repetitions,
+    kg: round(set.weight, 1),
+    timeS: round(set.duration),
+  };
 }
 
 const seconds = (value: unknown) => (value instanceof Date ? value.getTime() / 1000 : undefined);
-const num = (value: unknown) => (typeof value === "number" ? value : undefined);
 
-/** The record fields worth a timeline, in column order. */
-const RECORD_COLUMNS: Array<[string, (record: Message, start: number) => unknown]> = [
-  ["elapsedSeconds", (record, start) => Math.round((seconds(record.timestamp) ?? start) - start)],
-  ["distance", (record) => record.distance],
-  ["speed", (record) => record.enhancedSpeed ?? record.speed],
-  ["heartRate", (record) => record.heartRate],
-  ["cadence", (record) => record.cadence],
-  ["power", (record) => record.power],
-  ["altitude", (record) => record.enhancedAltitude ?? record.altitude],
-  ["lat", (record) => record.positionLat],
-  ["lon", (record) => record.positionLong],
-  ["temperature", (record) => record.temperature],
+/** The record fields worth a timeline. Positions are left out on purpose. */
+const TIMELINE: Array<[string, (record: Message, start: number) => unknown]> = [
+  ["s", (record, start) => Math.round((seconds(record.timestamp) ?? start) - start)],
+  ["distM", (record) => round(record.distance)],
+  ["kmh", (record) => round(num(record.enhancedSpeed ?? record.speed) !== undefined ? (num(record.enhancedSpeed ?? record.speed) as number) * 3.6 : undefined, 1)],
+  ["hr", (record) => record.heartRate],
+  ["cad", (record) => record.cadence],
+  ["w", (record) => record.power],
+  ["altM", (record) => round(record.enhancedAltitude ?? record.altitude)],
 ];
 
-function recordTable(records: Message[]): RecordTable {
+function timelineTable(records: Message[]): Table {
   const start = seconds(records[0]?.timestamp) ?? 0;
-  const values = RECORD_COLUMNS.map(([, read]) => records.map((record) => read(record, start) ?? null));
-  // Keep only the columns this activity actually recorded.
-  const used = RECORD_COLUMNS.map((_, index) => index).filter((index) => values[index]!.some((value) => value !== null));
-  return {
-    columns: used.map((index) => RECORD_COLUMNS[index]![0]),
-    rows: records.map((_, row) => used.map((index) => values[index]![row])),
-  };
+  return table(records.map((record) => Object.fromEntries(TIMELINE.map(([name, read]) => [name, read(record, start)]))));
 }
 
 /**

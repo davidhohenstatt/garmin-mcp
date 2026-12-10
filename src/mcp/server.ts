@@ -4,25 +4,15 @@ import { GarminClient } from "../garmin/client";
 import { today } from "../garmin/dates";
 import type { ToolContext } from "./context";
 import { registerActivityTools } from "./tools/activities";
-import { registerBodyTools } from "./tools/body";
-import { registerDailyTools } from "./tools/daily";
+import { registerDayTool } from "./tools/day";
 import { registerProfileTools } from "./tools/profile";
-import { registerSleepTools } from "./tools/sleep";
+import { registerTrendsTool } from "./tools/trends";
 
-export const SERVER_INFO = { name: "garmin-mcp", title: "Garmin Connect", version: "0.1.0" } as const;
+export const SERVER_INFO = { name: "garmin-mcp", title: "Garmin Connect", version: "0.2.0" } as const;
 
 function instructions(date: string, timeZone: string): string {
   const weekday = new Date(`${date}T12:00:00Z`).toLocaleDateString("en-GB", { weekday: "long", timeZone: "UTC" });
-  return `Read-only access to the user's own Garmin Connect data through Garmin's official Personal API.
-
-Today is ${weekday} ${date} (${timeZone}); today's data is partial until the day ends and the watch syncs. Dates are YYYY-MM-DD in the user's local calendar; when omitted, tools use today. Sleep and overnight HRV belong to the wake-up date, so Friday night's sleep is Saturday's record. "This week" is ambiguous: say which days you used.
-
-Choosing tools:
-- One day at a glance: garmin_get_daily_summary, then garmin_get_sleep and garmin_get_hrv for recovery.
-- Trends: garmin_get_daily_summaries, garmin_get_sleep_history, garmin_get_hrv_history, garmin_get_steps, garmin_get_stress, garmin_get_body_battery. Long ranges are split into the windows Garmin allows automatically. For months or a year, use period=week or period=month on the daily and sleep summaries and on garmin_get_weigh_ins, and groupBy on garmin_search_activities for distance or time totals; don't add up rows yourself.
-- Training: garmin_search_activities to find activities, garmin_get_activity for the summary and splits, garmin_get_activity_fit for laps and the second-by-second timeline.
-
-Units are metric unless noted: distance in metres, duration in seconds, speed in m/s, weight in kilograms. Timestamps are ISO 8601: fields ending in GMT are UTC; fields ending in Local are wall-clock time in the watch's time zone at that moment, which changes when the user travels. Bulky sample arrays are left out unless a tool's includeSamples/includeReadings/includeRecords option is set. The Personal API is read-only and has no training readiness, VO2 max, race predictions, devices, gear, courses or workout uploads; say so rather than estimating them. Fitness age (garmin_get_fitness_age) is the closest fitness indicator available.`;
+  return `The user's own Garmin data, read-only. Today is ${weekday} ${date} (${timeZone}); today's data is partial until the watch syncs. Dates are YYYY-MM-DD; sleep and HRV belong to the wake-up date. Results are compact tables ({columns, rows}); units are in column names. Not available from Garmin: training readiness, training status, race predictions. Say so rather than estimating.`;
 }
 
 /** Build a fresh server per request (the handler is stateless). */
@@ -34,10 +24,9 @@ export function createServer(env: Env): McpServer {
     today: today(timeZone),
   };
 
-  registerDailyTools(ctx);
-  registerSleepTools(ctx);
+  registerDayTool(ctx);
+  registerTrendsTool(ctx);
   registerActivityTools(ctx);
-  registerBodyTools(ctx);
   registerProfileTools(ctx);
   registerPrompts(ctx.server);
   return ctx.server;
@@ -57,7 +46,7 @@ function registerPrompts(server: McpServer) {
           role: "user",
           content: {
             type: "text",
-            text: `Assess my readiness to train ${date ? `on ${date}` : "today"}. Use last night's sleep, overnight HRV against my baseline, Body Battery, resting heart rate and stress, compare them with my last 2 weeks, and look at my training load over the last 7 days. Then recommend the kind and intensity of session that fits, and say which signal drives the recommendation.`,
+            text: `Assess my readiness to train ${date ? `on ${date}` : "today"}. Use garmin_day for today, garmin_trends for the last 14 days as a baseline, and garmin_activities with groupBy=week for recent load. Then recommend the kind and intensity of session that fits, and say which signal drives the recommendation.`,
           },
         },
       ],
@@ -77,7 +66,7 @@ function registerPrompts(server: McpServer) {
           role: "user",
           content: {
             type: "text",
-            text: `Review my last ${weeks || "4"} weeks of training. Summarise weekly volume per sport (distance, time, sessions), intensity (heart rate, training effect, load), long sessions and key workouts, and how sleep and HRV evolved alongside. Point out risky ramps, missing recovery and what is going well.`,
+            text: `Review my last ${weeks || "4"} weeks of training. Use garmin_activities with groupBy=week for volume and load per sport, the activity list for key sessions, and garmin_trends with period=week for sleep, HRV and resting HR alongside. Point out risky ramps, missing recovery and what is going well.`,
           },
         },
       ],

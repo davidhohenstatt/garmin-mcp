@@ -118,6 +118,9 @@ function runClaude(prompt, configPath) {
         turns: result.num_turns,
         costUsd: result.total_cost_usd,
         calls: [...calls.values()],
+        // Characters the tools returned: what this server adds to the conversation.
+        toolChars: [...calls.values()].reduce((sum, call) => sum + (call.chars ?? 0), 0),
+        usage: result.usage,
         answer: result.result ?? result.subtype,
       });
     });
@@ -148,7 +151,7 @@ await Promise.all(
       results.push({ ...result, missing, errors });
       writeFileSync(join(outDir, `${prompt.id}.json`), JSON.stringify(result, null, 2));
       console.log(
-        `${missing.length ? "MISS" : "ok  "} ${prompt.id.padEnd(26)} ${String(result.seconds).padStart(4)}s turns=${result.turns} errors=${errors} tools=${result.calls.map((call) => call.tool.replace("garmin_", "")).join(",")}${missing.length ? ` missing=${missing.join(";")}` : ""}`,
+        `${missing.length ? "MISS" : "ok  "} ${prompt.id.padEnd(26)} ${String(result.seconds).padStart(4)}s turns=${result.turns} errors=${errors} results=${result.toolChars}ch tools=${result.calls.map((call) => call.tool.replace("garmin_", "")).join(",")}${missing.length ? ` missing=${missing.join(";")}` : ""}`,
       );
     }
   }),
@@ -156,4 +159,5 @@ await Promise.all(
 
 writeFileSync(join(outDir, "summary.json"), JSON.stringify(results, null, 2));
 const cost = results.reduce((sum, result) => sum + (result.costUsd ?? 0), 0);
-console.log(`\n${results.filter((result) => !result.missing.length).length}/${results.length} used the expected tools · ${results.reduce((sum, r) => sum + r.errors, 0)} tool errors · $${cost.toFixed(2)} · ${outDir}`);
+const avgChars = Math.round(results.reduce((sum, result) => sum + result.toolChars, 0) / Math.max(1, results.length));
+console.log(`\n${results.filter((result) => !result.missing.length).length}/${results.length} used the expected tools · ${results.reduce((sum, r) => sum + r.errors, 0)} tool errors · ~${avgChars} result chars per question · $${cost.toFixed(2)} · ${outDir}`);

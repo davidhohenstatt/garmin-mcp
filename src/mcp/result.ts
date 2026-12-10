@@ -2,10 +2,10 @@ import type { CallToolResult } from "@modelcontextprotocol/server";
 import { GarminApiError } from "../garmin/client";
 
 /**
- * Upper bound for one tool result, in characters (~25k tokens). Larger results
- * crowd out the conversation and are cut by most MCP clients anyway.
+ * Upper bound for one tool result, in characters (~8k tokens). Larger results
+ * crowd out the conversation; tools offer coarser periods or filters instead.
  */
-export const MAX_RESULT_CHARS = 100_000;
+export const MAX_RESULT_CHARS = 30_000;
 
 export interface JsonResultOptions {
   /** A line for the model, shown before the data (e.g. what was left out). */
@@ -14,7 +14,13 @@ export interface JsonResultOptions {
   omit?: readonly string[];
 }
 
-/** Serialize data compactly: no nulls, no omitted keys, size-capped. */
+/**
+ * Coordinates and map data never reach the model: the only location a tool
+ * returns is the coarse `startLocation` it adds itself (see garmin/location.ts).
+ */
+const LOCATION_KEY = /(lat|latitude|lon|long|longitude|polyline)$/i;
+
+/** Serialize data compactly: no nulls, no coordinates, no omitted keys, size-capped. */
 export function jsonResult(data: unknown, options: JsonResultOptions = {}): CallToolResult {
   if (data === null || data === undefined) {
     return text(
@@ -27,15 +33,17 @@ export function jsonResult(data: unknown, options: JsonResultOptions = {}): Call
   let body = JSON.stringify(cleaned);
 
   if (body.length > MAX_RESULT_CHARS) {
-    if (!Array.isArray(cleaned)) {
+    const rows = tableRows(cleaned);
+    if (!rows) {
       return error(
-        `The result is ${body.length.toLocaleString("en")} characters, above the ${MAX_RESULT_CHARS.toLocaleString("en")} limit. Request a shorter date range, a lower limit, or leave sample/detail options off.`,
+        `The result is ${body.length.toLocaleString("en")} characters, above the ${MAX_RESULT_CHARS.toLocaleString("en")} limit. Request a shorter range, a coarser period or fewer options.`,
       );
     }
-    const kept = fitArray(cleaned);
-    body = JSON.stringify(kept);
+    const total = rows.length;
+    rows.splice(fitCount(rows, body.length - JSON.stringify(rows).length));
+    body = JSON.stringify(cleaned);
     notes.push(
-      `Truncated: showing the first ${kept.length} of ${cleaned.length} items to stay within the size limit. Request the rest separately (a later date range or the next page), or use a summary/aggregated option if the tool has one.`,
+      `Truncated: showing the first ${rows.length} of ${total} rows to stay within the size limit. Request the rest separately or use a coarser period.`,
     );
   }
 
@@ -62,14 +70,52 @@ export async function safely(run: () => Promise<CallToolResult>): Promise<CallTo
   }
 }
 
+/**
+ * Rows as `{ columns, rows }`: each key is written once instead of once per
+ * row, which roughly halves the size of a list. Missing values are null.
+ */
+export interface Table {
+  columns: string[];
+  rows: unknown[][];
+}
+
+export function table(records: ReadonlyArray<Record<string, unknown>>): Table {
+  const columns: string[] = [];
+  for (const record of records) {
+    for (const [key, value] of Object.entries(record)) {
+      if (value !== null && value !== undefined && !columns.includes(key)) columns.push(key);
+    }
+  }
+  return { columns, rows: records.map((record) => columns.map((column) => record[column] ?? null)) };
+}
+
+/** The row array to shorten when a result is too large: a bare array or the rows of a table. */
+function tableRows(value: unknown): unknown[] | undefined {
+  if (Array.isArray(value)) return value;
+  if (value && typeof value === "object" && Array.isArray((value as Table).rows) && Array.isArray((value as Table).columns)) {
+    return (value as Table).rows;
+  }
+  return undefined;
+}
+
+function fitCount(rows: unknown[], overhead: number): number {
+  let size = overhead + 2;
+  for (let index = 0; index < rows.length; index++) {
+    size += JSON.stringify(rows[index]).length + 1;
+    if (size > MAX_RESULT_CHARS) return index;
+  }
+  return rows.length;
+}
+
 function clean(value: unknown, omit: Set<string>, depth: number): unknown {
   if (Array.isArray(value)) return value.map((item) => clean(item, omit, depth + 1));
   // Float noise such as 0.7950000166893006 costs tokens and adds nothing.
-  if (typeof value === "number" && !Number.isInteger(value)) return Number(value.toPrecision(7));
+  if (typeof value === "number" && !Number.isInteger(value)) return Number(value.toPrecision(5));
   if (value === null || typeof value !== "object" || value instanceof Date) return value;
   const result: Record<string, unknown> = {};
   for (const [key, item] of Object.entries(value)) {
     if (item === null || item === undefined) continue;
+    if (LOCATION_KEY.test(key)) continue;
     // Omitted keys apply to the response objects themselves, not to arbitrary nested data.
     if (depth <= 2 && omit.has(key)) continue;
     result[key] = typeof item === "number" ? readableTimestamp(key, item) : clean(item, omit, depth + 1);
@@ -87,18 +133,7 @@ const MIN_EPOCH_MS = 1e12;
  */
 function readableTimestamp(key: string, value: number): unknown {
   if (value < MIN_EPOCH_MS || !Number.isInteger(value)) return clean(value, new Set(), 0);
-  if (/(GMT|Gmt)$/.test(key) || key === "beginTimestamp") return new Date(value).toISOString();
-  if (/Local$/.test(key)) return new Date(value).toISOString().slice(0, -1);
+  if (/(GMT|Gmt)$/.test(key) || key === "beginTimestamp") return new Date(value).toISOString().slice(0, 19) + "Z";
+  if (/Local$/.test(key)) return new Date(value).toISOString().slice(0, 19);
   return value;
-}
-
-function fitArray(items: unknown[]): unknown[] {
-  const kept: unknown[] = [];
-  let size = 2;
-  for (const item of items) {
-    size += JSON.stringify(item).length + 1;
-    if (size > MAX_RESULT_CHARS) break;
-    kept.push(item);
-  }
-  return kept;
 }

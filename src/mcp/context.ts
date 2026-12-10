@@ -42,11 +42,6 @@ export const dateRange = {
   endDate: date("Last day of the range, inclusive. Defaults to today").optional(),
 };
 
-export const includeSamples = z
-  .boolean()
-  .default(false)
-  .describe("Include the full-resolution sample arrays (hundreds of points per day). Leave off unless a timeline is needed.");
-
 /**
  * Resolve an optional range: `endDate` defaults to today and `startDate` to
  * `defaultDays` days ending on `endDate`. Returns an error message when invalid.
