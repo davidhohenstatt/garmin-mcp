@@ -632,7 +632,7 @@ describe("live-check fixes", () => {
         t += time;
       }
     });
-    const decoded = await activity(swim, "lap_swimming", { distance: 500, duration: 827, movingDuration: 561, averageSwolf: 40, poolLength: 2500, activeLengths: 20 });
+    const decoded = await activity(swim, "lap_swimming", { distance: 500, duration: 827, movingDuration: 561, averageSwolf: 40, poolLength: 25, activeLengths: 20 });
     expect(decoded).toMatchObject({ pace100m: "1:52", swolf: 40, poolM: 25, lengths: 20 });
     expect(decoded).not.toHaveProperty("kmh");
     expect(decoded.laps).toEqual({

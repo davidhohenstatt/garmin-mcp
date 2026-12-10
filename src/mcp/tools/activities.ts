@@ -41,6 +41,12 @@ function splitMetersFor(sport: string): number {
   return 0;
 }
 
+/** Pool length: the activity search reports centimetres (2500), the activity summary metres (25). */
+function poolMeters(value: unknown): number | undefined {
+  const length = positive(value);
+  return length === undefined ? undefined : length > 100 ? length / 100 : length;
+}
+
 /** The summary of `activity-service/activity/{id}`, in the same short columns as search rows. */
 function summarizeDetail(detail: Row): Row {
   const s = (detail.summaryDTO ?? {}) as Row;
@@ -61,7 +67,7 @@ function summarizeDetail(detail: Row): Row {
       ? {
           pace100m: swimPace(s.distance, s.movingDuration),
           swolf: pick("averageSwolf"),
-          poolM: positive(pick("poolLength")) !== undefined ? (pick("poolLength") as number) / 100 : undefined,
+          poolM: poolMeters(pick("poolLength")),
           lengths: pick("activeLengths"),
         }
       : { kmh: speed !== undefined ? round(speed * 3.6, 1) : undefined }),
