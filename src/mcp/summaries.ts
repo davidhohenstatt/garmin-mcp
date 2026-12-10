@@ -315,16 +315,46 @@ export function resolveMultisport(activities: Row[]): Row[] {
   });
 }
 
-/** Garmin's own key for a sport family, where the two differ. */
-const GARMIN_KEY: Record<string, string> = { strength: "strength_training" };
-/** Families with no single Garmin key: activities are filtered after fetching. */
-const LOCAL_FAMILIES = new Set(["ski_touring", "resort_skiing", "xc_skiing"]);
-
 export const SPORT_FAMILIES = ["running", "cycling", "swimming", "strength", "hiking", "walking", "ski_touring", "resort_skiing", "xc_skiing"];
 
-/** How to filter by a sport: a Garmin type key to send, or a family to filter by locally. */
-export function sportFilter(sport: string | undefined): { garminKey?: string; family?: string } {
+/**
+ * Garmin's search filter only accepts parent categories, verified against a
+ * real account: running, cycling, swimming, hiking, fitness_equipment and
+ * multi_sport work; child keys such as road_biking, lap_swimming or
+ * strength_training are rejected with HTTP 400.
+ */
+const PARENT_OF_FAMILY: Record<string, string> = {
+  running: "running",
+  cycling: "cycling",
+  swimming: "swimming",
+  hiking: "hiking",
+  walking: "walking",
+  strength: "fitness_equipment",
+};
+const PARENTS = new Set([...Object.values(PARENT_OF_FAMILY), "multi_sport"]);
+
+export interface SportFilter {
+  /** Parent category sent to Garmin, if there is one. */
+  garminKey?: string;
+  /** Local check on each activity's type key, when the parent is broader than what was asked. */
+  matches?: (typeKey: string) => boolean;
+}
+
+/**
+ * How to filter by `sport`: a family (running, strength, ski_touring…), a
+ * Garmin parent category, or any Garmin type key (road_biking,
+ * trail_running…). Garmin gets the parent category; anything narrower is
+ * filtered locally.
+ */
+export function sportFilter(sport: string | undefined): SportFilter {
   if (!sport) return {};
-  if (LOCAL_FAMILIES.has(sport)) return { family: sport };
-  return { garminKey: GARMIN_KEY[sport] ?? sport };
+  if (SPORT_FAMILIES.includes(sport)) {
+    const garminKey = PARENT_OF_FAMILY[sport];
+    // Families that are a whole Garmin parent need no local check.
+    if (garminKey === sport) return { garminKey };
+    return { garminKey, matches: (typeKey) => sportOf(typeKey) === sport };
+  }
+  if (PARENTS.has(sport)) return { garminKey: sport };
+  const wanted = normalize(sport);
+  return { garminKey: PARENT_OF_FAMILY[sportOf(sport)], matches: (typeKey) => normalize(typeKey) === wanted };
 }

@@ -97,7 +97,7 @@ export function registerActivityTools({ server, garmin, today }: ToolContext) {
     "garmin_activities",
     {
       title: "Activities",
-      description: `List activities newest first, or with groupBy totals per week, month or range and sport (count, km, hours, ascent, load, avg HR). sport takes a family (${SPORT_FAMILIES.join(", ")}) or a Garmin type key. Triathlon legs count under their sport; the race load once as multisport. groupBy without startDate covers 12 weeks. Swim rows have pace per 100 m. Use an id with garmin_activity.`,
+      description: `List activities newest first, or with groupBy totals per week, month or range and sport (count, km, hours, ascent, load, avg HR). sport takes a family (${SPORT_FAMILIES.join(", ")}) or a Garmin type key (road_biking, trail_running…). Triathlon legs count under their sport; the race load once as multisport. groupBy without startDate covers 12 weeks. Swim rows have pace per 100 m. Use an id with garmin_activity.`,
       inputSchema: z.object({
         startDate: date("Earliest start date").optional(),
         endDate: date("Latest start date").optional(),
@@ -111,7 +111,7 @@ export function registerActivityTools({ server, garmin, today }: ToolContext) {
     },
     ({ startDate, endDate, sport, search, groupBy, limit, offset }) =>
       safely(async () => {
-        const { garminKey, family } = sportFilter(sport);
+        const { garminKey, matches } = sportFilter(sport);
         const page = (start: number, size: number, excludeChildren: boolean, from: string | undefined, text: string | undefined) =>
           garmin.getJson<Row[]>("/activitylist-service/activities/search/activities", {
             start,
@@ -138,14 +138,19 @@ export function registerActivityTools({ server, garmin, today }: ToolContext) {
           if (first.length > 0 || !search || withoutAccents(search) === search) return first;
           return run(withoutAccents(search));
         };
-        const ofFamily = (rows: Row[]) => (family ? rows.filter((row) => sportOf(String(row.type ?? "")) === family) : rows);
+        const ofSport = (rows: Row[]) => (matches ? rows.filter((row) => row.loadOnly || matches(String(row.type ?? ""))) : rows);
+        const noneFound = () =>
+          error(
+            `No ${sport} activities in this range. sport takes a family (${SPORT_FAMILIES.join(", ")}) or a Garmin type key such as trail_running, road_biking, lap_swimming, indoor_cycling or strength_training.`,
+          );
 
         try {
           if (groupBy) {
             const from = startDate ?? addDays(endDate ?? today, -(DEFAULT_TOTALS_DAYS - 1));
             // Children included: multisport legs then count as swim, bike and run.
             const all = await withAccentFallback((text) => scan(false, from, text));
-            const activities = ofFamily(resolveMultisport(all.map(summarizeActivity)));
+            const activities = ofSport(resolveMultisport(all.map(summarizeActivity)));
+            if (sport && activities.length === 0) return noneFound();
             const capped = all.length >= MAX_SCANNED_ACTIVITIES;
             const races = activities.some((row) => row.loadOnly) ? " Race training load is in the multisport rows; legs carry distance and time." : "";
             return jsonResult(table(activityTotals(activities, groupBy)), {
@@ -155,13 +160,13 @@ export function registerActivityTools({ server, garmin, today }: ToolContext) {
             });
           }
 
-          if (family) {
-            // No single Garmin key for this family: filter locally, then page.
-            const all = ofFamily((await withAccentFallback((text) => scan(true, startDate, text))).map(summarizeActivity));
+          if (matches) {
+            // Narrower than Garmin's parent category: fetch the parent, filter locally, then page.
+            const all = ofSport((await withAccentFallback((text) => scan(true, startDate, text))).map(summarizeActivity));
             const rows = all.slice(offset, offset + limit);
-            if (rows.length === 0) return jsonResult(null);
+            if (rows.length === 0) return offset > 0 ? jsonResult(null) : noneFound();
             const more = all.length > offset + limit ? ` More: offset=${offset + limit}.` : "";
-            return jsonResult(table(rows), { note: `${rows.length} ${family} activities, newest first.${more}` });
+            return jsonResult(table(rows), { note: `${rows.length} ${sport} activities, newest first.${more}` });
           }
 
           const rows = (await withAccentFallback(async (text) => (await page(offset, limit, true, startDate, text)) ?? [])).map(summarizeActivity);

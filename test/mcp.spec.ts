@@ -503,10 +503,32 @@ describe("live-check fixes", () => {
     expect(day.wellness).toEqual({ bbCharged: 57, bbDrained: 75, napMin: 150 });
   });
 
-  it("maps sport families to Garmin keys and filters ski families locally", async () => {
+  it("sends Garmin parent categories and filters narrower sports locally", async () => {
+    garmin = mockGarmin(() =>
+      Response.json([
+        { activityId: 7, startTimeLocal: "2026-12-09 22:09:00", activityType: { typeKey: "strength_training" }, duration: 1990 },
+        { activityId: 8, startTimeLocal: "2026-11-26 21:26:00", activityType: { typeKey: "indoor_rowing" }, duration: 600 },
+      ]),
+    );
+    const strength = await callTool("garmin_activities", { sport: "strength" });
+    expect(garmin.calls.at(-1)!.searchParams.get("activityType")).toBe("fitness_equipment");
+    expect(JSON.parse(strength.content.at(-1)!.text).rows.map((row: unknown[]) => row[0])).toEqual([7]);
+
+    garmin.restore();
+    garmin = mockGarmin(() =>
+      Response.json([
+        { activityId: 1, startTimeLocal: "2026-09-28 12:20:00", activityType: { typeKey: "road_biking" }, duration: 9000 },
+        { activityId: 2, startTimeLocal: "2026-12-01 19:35:00", activityType: { typeKey: "indoor_cycling" }, duration: 4500 },
+      ]),
+    );
+    const road = await callTool("garmin_activities", { sport: "road_biking" });
+    expect(garmin.calls.at(-1)!.searchParams.get("activityType")).toBe("cycling");
+    expect(JSON.parse(road.content.at(-1)!.text).rows.map((row: unknown[]) => row[0])).toEqual([1]);
+
+    garmin.restore();
     garmin = mockGarmin(() => Response.json([]));
-    await callTool("garmin_activities", { sport: "strength" });
-    expect(garmin.calls.at(-1)!.searchParams.get("activityType")).toBe("strength_training");
+    await callTool("garmin_activities", { sport: "swimming" });
+    expect(garmin.calls.at(-1)!.searchParams.get("activityType")).toBe("swimming");
 
     garmin.restore();
     garmin = mockGarmin(() =>
@@ -522,10 +544,11 @@ describe("live-check fixes", () => {
   });
 
   it("explains an unknown sport", async () => {
-    garmin = mockGarmin(() => new Response("{}", { status: 400 }));
+    garmin = mockGarmin(() => Response.json([{ activityId: 1, activityType: { typeKey: "running" } }]));
     const result = await callTool("garmin_activities", { sport: "quidditch" });
+    expect(garmin.calls.at(-1)!.searchParams.has("activityType")).toBe(false);
     expect(result.isError).toBe(true);
-    expect(result.content[0]!.text).toMatch(/ski_touring/);
+    expect(result.content[0]!.text).toMatch(/No quidditch activities.*ski_touring/);
   });
 
   it("retries an accented search without accents", async () => {
